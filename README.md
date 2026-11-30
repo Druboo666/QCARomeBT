@@ -6,8 +6,10 @@ USB `0b05:1825`). macOS' own `bluetoothd` then drives the controller.
 - Needs Lilu and BlueToolFixup, plus these NVRAM values under
   `7C436110-AB2A-4BBB-A880-FE41995C9F82`: `bluetoothInternalControllerInfo` =
   14 zero bytes, `bluetoothExternalDongleFailed` = `00`.
-- Firmware is not included. Put linux-firmware's `qca/rampatch_usb_00000302.bin`
-  and `qca/nvm_usb_00000302.bin` in `firmware/`, then:
+- `firmware/` holds `rampatch_usb_00000302.bin` and `nvm_usb_00000302.bin` from
+  linux-firmware, unmodified. They are under their own license, see
+  `firmware/LICENSE.QualcommAtheros_ath10k` and `firmware/NOTICE.qca`.
+- To build:
 
       git clone --depth 1 https://github.com/acidanthera/MacKernelSDK
       sh build.sh
@@ -26,4 +28,5 @@ miss the change, then keep showing Bluetooth as off.
 Boot-args: `-qcabtoff` (or `-x`) disables the kext, `-qcabtkeep` disables the
 restart after wake.
 
-The upload sequence follows Linux `btusb_setup_qca()`. GPL-3.0, see LICENSE.
+The upload sequence follows Linux `btusb_setup_qca()`. The kext code is GPL-3.0,
+see LICENSE.
