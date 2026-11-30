@@ -1,0 +1,21 @@
+# QCARomeBT
+
+A macOS kext that loads firmware into the Bluetooth half of a QCA6174A (ROME 3.2, ROM 0x302,
+USB `0b05:1825`). macOS' own `bluetoothd` then drives the controller.
+
+- Needs Lilu and BlueToolFixup, plus these NVRAM values under
+  `7C436110-AB2A-4BBB-A880-FE41995C9F82`: `bluetoothInternalControllerInfo` =
+  14 zero bytes, `bluetoothExternalDongleFailed` = `00`.
+- Firmware is not included. Put linux-firmware's `qca/rampatch_usb_00000302.bin`
+  and `qca/nvm_usb_00000302.bin` in `firmware/`, then:
+
+      git clone --depth 1 https://github.com/acidanthera/MacKernelSDK
+      sh build.sh
+
+- Tested only on macOS 26.7.3 (25G342), x86_64, with an ASUS Z170 board.
+- For another USB ID, change `idVendor` / `idProduct` in `Info.plist`. Other ROM
+  versions are refused; they need their own firmware.
+
+Boot-args: `-qcabtoff` (or `-x`) disables the kext.
+
+The upload sequence follows Linux `btusb_setup_qca()`. GPL-3.0, see LICENSE.

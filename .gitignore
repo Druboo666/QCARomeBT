@@ -1,0 +1,6 @@
+/build/
+/QCARomeBT.kext/
+/Firmware.h
+/firmware/*.bin
+/MacKernelSDK/
+.DS_Store
