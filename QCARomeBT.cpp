@@ -1,13 +1,17 @@
 // Firmware uploader for the Qualcomm Atheros QCA6174A (ROME 3.2, ROM 0x302)
 // Bluetooth function, USB 0b05:1825. Sequence follows Linux btusb_setup_qca().
 // The device is left closed afterwards; macOS' bluetoothd drives it directly.
-// Boot-arg -qcabtoff (or -x) disables the kext.
+// Boot-arg -qcabtoff (or -x) disables the kext; -qcabtkeep leaves bluetoothd
+// running after wake.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/usb/IOUSBHostDevice.h>
 #include <IOKit/usb/IOUSBHostInterface.h>
 #include <IOKit/usb/IOUSBHostPipe.h>
 #include <pexpert/pexpert.h>
+#include <kern/thread_call.h>
+#include <mach/mach_time.h>
+#include <sys/proc.h>
 #include "Firmware.h"
 
 #define QLOG(fmt,...) IOLog("QCARomeBT: " fmt "\n",##__VA_ARGS__)
@@ -19,6 +23,10 @@ constexpr uint8_t kDownload=0x01, kCheckStatus=0x05, kGetVersion=0x09;
 constexpr uint8_t kPatched=0x80, kConfigured=0x40;
 constexpr uint8_t kBulkOut=0x02;
 constexpr uint32_t kTimeoutMs=5000;
+constexpr int kSigKill=9;
+// Time asleep since boot when the device was last set up (ns; Intel TSC units).
+uint64_t gSleptAtSetup=0;
+bool gWasSetUp=false;
 }
 
 class QCARomeBT : public IOService {
@@ -143,6 +151,55 @@ IOReturn QCARomeBT::setup() {
     return result;
 }
 
+// After S3 the controller re-enumerates as a new device. bluetoothd notices both
+// the removal and the new arrival but never reopens the transport, so every HCI
+// command fails until it restarts (what turning Bluetooth off and on does).
+// launchd relaunches it at once; pairings and the power setting are kept.
+static int bluetoothdPID() {
+    OSDictionary *matching=IOService::serviceMatching("IOBluetoothHCIController");
+    if(!matching)return 0;
+    OSIterator *controllers=IOService::getMatchingServices(matching);
+    matching->release();
+    if(!controllers)return 0;
+    int found=0;
+    while(auto *controller=OSDynamicCast(IOService,controllers->getNextObject())){
+        OSIterator *clients=controller->getClientIterator();
+        if(!clients)continue;
+        while(auto *client=OSDynamicCast(IOService,clients->getNextObject())){
+            OSObject *object=client->copyProperty("IOUserClientCreator");
+            auto *creator=OSDynamicCast(OSString,object);
+            const char *text=creator?creator->getCStringNoCopy():nullptr;
+            int pid=0;
+            if(text && !strncmp(text,"pid ",4))for(text+=4;*text>='0' && *text<='9' && pid<1000000;++text)pid=pid*10+(*text-'0');
+            if(object)object->release();
+            if(pid<=1)continue;
+            char name[33]{};
+            proc_name(pid,name,sizeof(name)-1);
+            if(!strcmp(name,"bluetoothd"))found=pid;
+        }
+        clients->release();
+    }
+    controllers->release();
+    return found;
+}
+
+static uint64_t sleptTime() {return mach_continuous_time()-mach_absolute_time();}
+
+// Control Center's Bluetooth queue stalls for several seconds around wake. If
+// bluetoothd restarts meanwhile, it misses the power-on change and shows "off".
+constexpr uint32_t kRestartDelayMs=15000;
+thread_call_t gRestartCall=nullptr;
+int gStalePID=0;
+
+static void restartBluetoothd(thread_call_param_t,thread_call_param_t) {
+    // Slept again: the next re-enumeration schedules its own restart. A changed
+    // pid means bluetoothd has already restarted (user toggle or crash).
+    const int pid=bluetoothdPID();
+    if(sleptTime()>gSleptAtSetup+1000000000ULL || !pid || pid!=gStalePID)return;
+    QLOG("restarting bluetoothd (pid %d) for the re-enumerated controller",pid);
+    proc_signal(pid,kSigKill);
+}
+
 bool QCARomeBT::start(IOService *provider) {
     int value=0;
     if(PE_parse_boot_argn("-qcabtoff",&value,sizeof(value)) || PE_parse_boot_argn("-x",&value,sizeof(value)))return false;
@@ -161,5 +218,20 @@ bool QCARomeBT::start(IOService *provider) {
     }
     setProperty("QCASetupResult",uint64_t(uint32_t(result)),32);
     registerService();
+    if(result==kIOReturnSuccess){
+        // Only a re-enumeration across sleep: at boot, or when bluetoothd resets
+        // the device itself, its transport is in order. -qcabtkeep disables this.
+        const uint64_t slept=sleptTime();
+        const bool woke=gWasSetUp && slept>gSleptAtSetup+1000000000ULL;
+        gSleptAtSetup=slept;gWasSetUp=true;
+        if(woke && !PE_parse_boot_argn("-qcabtkeep",&value,sizeof(value)) && (gStalePID=bluetoothdPID())){
+            if(!gRestartCall)gRestartCall=thread_call_allocate(restartBluetoothd,nullptr);
+            if(gRestartCall){
+                AbsoluteTime deadline;
+                clock_interval_to_deadline(kRestartDelayMs,kMillisecondScale,&deadline);
+                thread_call_enter_delayed(gRestartCall,deadline);
+            }
+        }
+    }
     return true;
 }

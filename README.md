@@ -16,6 +16,14 @@ USB `0b05:1825`). macOS' own `bluetoothd` then drives the controller.
 - For another USB ID, change `idVendor` / `idProduct` in `Info.plist`. Other ROM
   versions are refused; they need their own firmware.
 
-Boot-args: `-qcabtoff` (or `-x`) disables the kext.
+## Sleep
+
+Where the USB controller loses power in S3, the chip returns as a new device and
+`bluetoothd` never reopens it. 15 s after such a wake the kext restarts
+`bluetoothd`. The delay matters: Control Center stalls around wake and would
+miss the change, then keep showing Bluetooth as off.
+
+Boot-args: `-qcabtoff` (or `-x`) disables the kext, `-qcabtkeep` disables the
+restart after wake.
 
 The upload sequence follows Linux `btusb_setup_qca()`. GPL-3.0, see LICENSE.
