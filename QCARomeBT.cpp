@@ -3,7 +3,7 @@
 // The device is left closed afterwards; macOS' bluetoothd drives it directly.
 // Boot-arg -qcabtoff (or -x) disables the kext; -qcabtkeep leaves bluetoothd
 // running after wake; -qcabtnoreset skips the HCI Reset of a controller that
-// kept its firmware.
+// kept its firmware; -qcabtnokeep stops keeping bluetoothd's file in memory.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/usb/IOUSBHostDevice.h>
@@ -13,6 +13,10 @@
 #include <kern/thread_call.h>
 #include <mach/mach_time.h>
 #include <sys/proc.h>
+#include <sys/vnode.h>
+#include <sys/fcntl.h>
+#include <libkern/OSByteOrder.h>
+#include <libkern/OSKextLib.h>
 #include "Firmware.h"
 
 #define QLOG(fmt,...) IOLog("QCARomeBT: " fmt "\n",##__VA_ARGS__)
@@ -288,11 +292,101 @@ static void restartBluetoothd(thread_call_param_t,thread_call_param_t) {
     proc_signal(pid,kSigKill);
 }
 
+// BlueToolFixup patches bluetoothd in the file's shared cached pages. The file is
+// APFS-compressed, and a page-in checks a whole 16 KB block, cached pages included.
+// If a page next to a patched one was evicted, that check fails (error 94) and
+// bluetoothd dies with SIGBUS at every launch. See acidanthera/bugtracker#2575.
+// read() still loads such a page, so read the file regularly: missing pages are
+// back before bluetoothd needs them, or at the latest before launchd's next try.
+namespace {
+constexpr char kDaemonPath[]="/usr/sbin/bluetoothd";
+constexpr uint32_t kKeepBuffer=64*1024, kKeepFirstMs=20000, kKeepEveryMs=2000;
+constexpr uint32_t kFatMagic=0xcafebabe, kCPUx86_64=0x01000007;
+bool gKeepStarted=false;
+
+errno_t readDaemon(vnode_t file,uint8_t *buffer,vfs_context_t context,uint64_t &bytes) {
+    kauth_cred_t credential=vfs_context_ucred(context);
+    off_t at=0,end=0;
+    int left=0;
+    errno_t error=vn_rdwr(UIO_READ,file,reinterpret_cast<caddr_t>(buffer),int(kKeepBuffer),0,UIO_SYSSPACE,0,credential,&left,vfs_context_proc(context));
+    if(error)return error;
+    const uint32_t have=kKeepBuffer-uint32_t(left);
+    if(have<kKeepBuffer)return EFTYPE;
+    // Only the x86_64 slice of a universal file; the other one is never mapped.
+    if(OSReadBigInt32(buffer,0)==kFatMagic){
+        const uint32_t count=OSReadBigInt32(buffer,4);
+        for(uint32_t i=0;i<count && i<8;++i){
+            const uint8_t *arch=buffer+8+i*20;
+            if(OSReadBigInt32(arch,0)!=kCPUx86_64)continue;
+            at=OSReadBigInt32(arch,8)&~uint32_t(kKeepBuffer-1);
+            end=off_t(OSReadBigInt32(arch,8))+OSReadBigInt32(arch,12);
+        }
+        if(!end)return ENOEXEC;
+    }else{
+        end=off_t(256)<<20; // Thin file: until the end.
+    }
+    for(bytes=0;at<end;at+=kKeepBuffer){
+        error=vn_rdwr(UIO_READ,file,reinterpret_cast<caddr_t>(buffer),int(kKeepBuffer),at,UIO_SYSSPACE,0,credential,&left,vfs_context_proc(context));
+        if(error)return error;
+        bytes+=kKeepBuffer-uint32_t(left);
+        if(left)break;
+    }
+    return 0;
+}
+
+void keepDaemonResident(void *,wait_result_t) {
+    auto *buffer=static_cast<uint8_t *>(IOMalloc(kKeepBuffer));
+    vfs_context_t context=vfs_context_create(nullptr);
+    if(!buffer || !context){
+        QLOG("keep: out of memory");
+        if(context)vfs_context_rele(context);
+        if(buffer)IOFree(buffer,kKeepBuffer);
+        thread_terminate(current_thread());
+        return;
+    }
+    errno_t last=-1;
+    for(IOSleep(kKeepFirstMs);;IOSleep(kKeepEveryMs)){
+        // This kext starts before the root volume is mounted.
+        vnode_t root=vfs_rootvnode();
+        if(!root)continue;
+        vnode_put(root);
+        vnode_t file=nullptr;
+        uint64_t bytes=0;
+        errno_t error=vnode_open(kDaemonPath,FREAD,0,0,&file,context);
+        if(!error){
+            error=readDaemon(file,buffer,context,bytes);
+            vnode_close(file,FREAD,context); // Reopened each time, never held.
+        }
+        if(error!=last){ // Once per change, not every round.
+            if(error)QLOG("keep: reading %s failed: %d",kDaemonPath,error);
+            else QLOG("keep: holding %llu bytes of %s in memory",bytes,kDaemonPath);
+            last=error;
+        }
+    }
+}
+
+void startKeeping() {
+    int value=0;
+    if(gKeepStarted || PE_parse_boot_argn("-qcabtnokeep",&value,sizeof(value)))return;
+    // The thread never ends, so the kext must never be unloaded under it.
+    if(OSKextRetainKextWithLoadTag(OSKextGetCurrentLoadTag())!=kOSReturnSuccess){QLOG("keep: cannot retain the kext");return;}
+    thread_t thread=THREAD_NULL;
+    if(kernel_thread_start(keepDaemonResident,nullptr,&thread)!=KERN_SUCCESS){
+        OSKextReleaseKextWithLoadTag(OSKextGetCurrentLoadTag());
+        QLOG("keep: cannot start the thread");
+        return;
+    }
+    thread_deallocate(thread);
+    gKeepStarted=true;
+}
+}
+
 bool QCARomeBT::start(IOService *provider) {
     int value=0;
     if(PE_parse_boot_argn("-qcabtoff",&value,sizeof(value)) || PE_parse_boot_argn("-x",&value,sizeof(value)))return false;
     _device=OSDynamicCast(IOUSBHostDevice,provider);
     if(!_device || !IOService::start(provider))return false;
+    startKeeping();
     IOReturn result=kIOReturnExclusiveAccess;
     if(_device->open(this)){
         for(int attempt=0;attempt<2;++attempt){

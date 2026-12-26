@@ -29,8 +29,21 @@ When the controller comes back with its firmware still loaded (USB standby
 power keeps it alive through sleep), the kext sends an HCI Reset first, so
 bluetoothd starts from a clean controller instead of the pre-sleep state.
 
-Boot-args: `-qcabtoff` (or `-x`) disables the kext, `-qcabtkeep` disables the
-restart after wake, `-qcabtnoreset` skips the HCI Reset.
+## bluetoothd crashing with SIGBUS
+
+BlueToolFixup patches `bluetoothd` in the file's cached pages. When macOS evicts
+a page next to a patched one, loading it again fails APFS' integrity check and
+`bluetoothd` crashes at every launch, so Bluetooth stays off
+(acidanthera/bugtracker#2575). Until that is fixed in BlueToolFixup, the kext
+reads the file every 2 s, which keeps its pages loaded and brings back any that
+went missing. This makes the crash unlikely and short, not impossible.
+
+## Boot-args
+
+- `-qcabtoff` (or `-x`): disables the kext
+- `-qcabtkeep`: no restart of `bluetoothd` after wake
+- `-qcabtnoreset`: no HCI Reset
+- `-qcabtnokeep`: no regular reading of `bluetoothd`'s file
 
 The upload sequence follows Linux `btusb_setup_qca()`. The kext code is GPL-3.0,
 see LICENSE.
