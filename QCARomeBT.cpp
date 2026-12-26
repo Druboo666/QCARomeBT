@@ -2,7 +2,8 @@
 // Bluetooth function, USB 0b05:1825. Sequence follows Linux btusb_setup_qca().
 // The device is left closed afterwards; macOS' bluetoothd drives it directly.
 // Boot-arg -qcabtoff (or -x) disables the kext; -qcabtkeep leaves bluetoothd
-// running after wake.
+// running after wake; -qcabtnoreset skips the HCI Reset of a controller that
+// kept its firmware.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/usb/IOUSBHostDevice.h>
@@ -39,6 +40,7 @@ private:
     IOReturn download(IOUSBHostPipe *pipe,const uint8_t *data,uint32_t length,uint16_t header);
     IOReturn setup();
     IOReturn upload(uint8_t status);
+    IOReturn hciReset();
     IOUSBHostInterface *copyInterface0();
     IOUSBHostDevice *_device=nullptr;
 };
@@ -130,6 +132,88 @@ IOReturn QCARomeBT::upload(uint8_t status) {
     return result;
 }
 
+// When the controller re-enumerates with its firmware still loaded (sleep with
+// USB standby power), it keeps its HCI state from before and sometimes ignores
+// bluetoothd's first command (STATUS 408). Once it never recovered and needed
+// a power cut. Reset it here, like a fresh power-on, and consume the event so
+// bluetoothd starts with an empty queue.
+namespace {
+struct EventWait {IOLock *lock;bool done;IOReturn status;uint32_t bytes;};
+void eventDone(void *,void *parameter,IOReturn status,uint32_t bytes) {
+    auto *wait=static_cast<EventWait *>(parameter);
+    IOLockLock(wait->lock);
+    wait->status=status;wait->bytes=bytes;wait->done=true;
+    IOLockWakeup(wait->lock,wait,false);
+    IOLockUnlock(wait->lock);
+}
+}
+
+IOReturn QCARomeBT::hciReset() {
+    IOReturn result=_device->setConfiguration(1,false);
+    if(result!=kIOReturnSuccess){QLOG("reset: set configuration failed: 0x%x",result);return result;}
+    IOUSBHostInterface *interface=copyInterface0();
+    if(!interface){QLOG("reset: interface 0 missing");return kIOReturnNotFound;}
+    if(!interface->open(this)){QLOG("reset: cannot open interface 0");interface->release();return kIOReturnExclusiveAccess;}
+    uint8_t eventAddress=0;
+    // Interrupt IN endpoint of interface 0, alternate 0 (0x81 on this card).
+    if(const auto *config=interface->getConfigurationDescriptor()){
+        const auto *p=reinterpret_cast<const uint8_t *>(config);
+        const uint32_t total=USBToHost16(config->wTotalLength);
+        bool inside=false;
+        for(uint32_t at=0;at+2<=total && p[at]>=2 && at+p[at]<=total;at+=p[at]){
+            if(p[at+1]==4 && p[at]>=9)inside=p[at+2]==0 && p[at+3]==0;
+            else if(inside && p[at+1]==5 && p[at]>=7 && (p[at+2]&0x80) && (p[at+3]&3)==3){eventAddress=p[at+2];break;}
+        }
+    }
+    IOUSBHostPipe *pipe=eventAddress?interface->copyPipe(eventAddress):nullptr;
+    IOBufferMemoryDescriptor *buffer=pipe?_device->createIOBuffer(kIODirectionIn,64):nullptr;
+    IOLock *lock=IOLockAlloc();
+    result=kIOReturnNoResources;
+    if(pipe && buffer && lock && buffer->prepare()==kIOReturnSuccess){
+        static const uint8_t command[3]={0x03,0x0c,0x00}; // HCI_Reset
+        uint64_t deadline;
+        clock_interval_to_deadline(2000,kMillisecondScale,&deadline);
+        result=kIOReturnTimeout;
+        // Earlier events may still be queued; read until Reset's Command Complete.
+        for(int event=0;event<8;++event){
+            EventWait wait{lock,false,kIOReturnSuccess,0};
+            IOUSBHostCompletion completion{this,eventDone,&wait};
+            if(pipe->io(buffer,64,&completion,0)!=kIOReturnSuccess){result=kIOReturnError;break;}
+            if(event==0){
+                const IOReturn sent=control(0x20,0x00,command,nullptr,sizeof(command));
+                if(sent!=kIOReturnSuccess)QLOG("reset: command failed: 0x%x",sent);
+            }
+            IOLockLock(lock);
+            while(!wait.done && IOLockSleepDeadline(lock,&wait,deadline,THREAD_UNINT)!=THREAD_TIMED_OUT){}
+            const bool done=wait.done;
+            IOLockUnlock(lock);
+            if(!done){
+                pipe->abort(IOUSBHostIOSource::kAbortSynchronous,kIOReturnAborted,this);
+                IOLockLock(lock);
+                while(!wait.done)IOLockSleep(lock,&wait,THREAD_UNINT);
+                IOLockUnlock(lock);
+                break;
+            }
+            if(wait.status!=kIOReturnSuccess){result=wait.status;break;}
+            const auto *e=static_cast<const uint8_t *>(buffer->getBytesNoCopy());
+            if(wait.bytes>=6 && e[0]==0x0e && e[3]==0x03 && e[4]==0x0c){
+                result=e[5]==0?kIOReturnSuccess:kIOReturnError;
+                setProperty("QCAResetStatus",uint64_t(e[5]),8);
+                if(event)QLOG("reset: skipped %d queued event(s)",event);
+                break;
+            }
+        }
+        buffer->complete();
+    }
+    if(lock)IOLockFree(lock);
+    if(buffer)buffer->release();
+    if(pipe)pipe->release();
+    interface->close(this);
+    interface->release();
+    QLOG("HCI reset result 0x%x (event endpoint 0x%02x)",result,eventAddress);
+    return result;
+}
+
 IOReturn QCARomeBT::setup() {
     uint8_t version[20]{},status=0;
     IOReturn result=control(0xc0,kGetVersion,nullptr,version,sizeof(version));
@@ -142,6 +226,10 @@ IOReturn QCARomeBT::setup() {
     setProperty("QCAStatusBefore",uint64_t(status),8);
     if((status&(kPatched|kConfigured))==(kPatched|kConfigured)){
         QLOG("firmware already present (patch 0x%x, status 0x%02x)",le32(version+4),status);
+        // Best effort: a failed reset leaves things as they were before.
+        int value=0;
+        if(!PE_parse_boot_argn("-qcabtnoreset",&value,sizeof(value)))
+            setProperty("QCAResetResult",uint64_t(uint32_t(hciReset())),32);
         return kIOReturnSuccess;
     }
     result=upload(status);

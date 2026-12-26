@@ -25,8 +25,12 @@ Where the USB controller loses power in S3, the chip returns as a new device and
 `bluetoothd`. The delay matters: Control Center stalls around wake and would
 miss the change, then keep showing Bluetooth as off.
 
+When the controller comes back with its firmware still loaded (USB standby
+power keeps it alive through sleep), the kext sends an HCI Reset first, so
+bluetoothd starts from a clean controller instead of the pre-sleep state.
+
 Boot-args: `-qcabtoff` (or `-x`) disables the kext, `-qcabtkeep` disables the
-restart after wake.
+restart after wake, `-qcabtnoreset` skips the HCI Reset.
 
 The upload sequence follows Linux `btusb_setup_qca()`. The kext code is GPL-3.0,
 see LICENSE.
